@@ -15,8 +15,10 @@
 # limitations under the License.
 
 import os
+import json
 import grpc
 from flask import Flask, request, jsonify
+import google.generativeai as genai
 
 import demo_pb2
 import demo_pb2_grpc
@@ -34,6 +36,54 @@ logger.info(f"product catalog address: {catalog_addr}")
 channel = grpc.insecure_channel(catalog_addr)
 product_catalog_stub = demo_pb2_grpc.ProductCatalogServiceStub(channel)
 
+# Gemini client (optional - only used if GEMINI_API_KEY is set)
+gemini_api_key = os.environ.get('GEMINI_API_KEY', '')
+gemini_model = None
+if gemini_api_key:
+    genai.configure(api_key=gemini_api_key)
+    gemini_model = genai.GenerativeModel('gemini-1.5-flash-8b')
+    logger.info("Gemini client initialized for smart comparison")
+else:
+    logger.info("GEMINI_API_KEY not set - smart comparison disabled")
+
+
+def get_smart_recommendation(products, query):
+    """
+    Use Gemini to analyze products and recommend the best one based on user query.
+    """
+    if not gemini_model:
+        return None
+
+    # Build product descriptions for the prompt
+    product_descriptions = []
+    for p in products:
+        price = f"${p['price']['units']}.{p['price']['nanos'] // 10000000:02d}"
+        product_descriptions.append(
+            f"- {p['name']} (ID: {p['id']}): {p['description']} | Price: {price} | Categories: {', '.join(p['categories'])}"
+        )
+
+    products_text = "\n".join(product_descriptions)
+
+    prompt = f"""A customer is comparing products and has a specific need.
+
+Customer's query: "{query}"
+
+Available products:
+{products_text}
+
+Based on the customer's query, which product would you recommend and why?
+Respond ONLY with valid JSON (no other text) in this format:
+{{"recommended_id": "THE_PRODUCT_ID", "reason": "Brief explanation of why this product best matches their needs"}}
+"""
+
+    try:
+        response = gemini_model.generate_content(prompt)
+        result = json.loads(response.text)
+        return result
+    except Exception as e:
+        logger.error(f"Gemini API error: {e}")
+        return None
+
 
 def create_app():
     app = Flask(__name__)
@@ -45,9 +95,9 @@ def create_app():
     @app.route('/compare', methods=['POST'])
     def compare_products():
         """
-        Compare 2-3 products.
-        Request body: { "product_ids": ["id1", "id2", "id3"] }
-        Response: { "products": [...], "summary": "..." }
+        Compare 2-3 products with optional smart recommendation.
+        Request body: { "product_ids": ["id1", "id2"], "query": "optional user query" }
+        Response: { "products": [...], "summary": "...", "recommendation": {...} }
         """
         data = request.get_json()
 
@@ -55,6 +105,7 @@ def create_app():
             return jsonify({"error": "product_ids required"}), 400
 
         product_ids = data['product_ids']
+        query = data.get('query', '')  # Optional query for smart comparison
 
         # Validate: must have 2-3 products
         if len(product_ids) < 2:
@@ -62,7 +113,7 @@ def create_app():
         if len(product_ids) > 3:
             return jsonify({"error": "Maximum 3 products allowed for comparison"}), 400
 
-        logger.info(f"[CompareProducts] comparing products: {product_ids}")
+        logger.info(f"[CompareProducts] comparing products: {product_ids}, query: {query}")
 
         # Fetch product details from ProductCatalogService
         products = []
@@ -99,18 +150,29 @@ def create_app():
                 logger.error(f"Failed to get product {product_id}: {e}")
                 return jsonify({"error": f"Product not found: {product_id}"}), 404
 
-        # Generate summary
+        # Generate basic summary (cheapest)
         summary = ""
         if cheapest:
             price_str = f"${cheapest['price']['units']}.{cheapest['price']['nanos'] // 10000000:02d}"
             summary = f"{cheapest['name']} is the cheapest option at {price_str}"
 
+        # Get smart recommendation if query provided
+        recommendation = None
+        if query and gemini_model:
+            recommendation = get_smart_recommendation(products, query)
+            logger.info(f"[CompareProducts] smart recommendation: {recommendation}")
+
         logger.info(f"[CompareProducts] returning {len(products)} products")
 
-        return jsonify({
+        response_data = {
             "products": products,
             "summary": summary
-        })
+        }
+
+        if recommendation:
+            response_data["recommendation"] = recommendation
+
+        return jsonify(response_data)
 
     return app
 
